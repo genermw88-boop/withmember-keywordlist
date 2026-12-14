@@ -231,6 +231,44 @@ def audit(old,day,name,menu):
             item['pairs'].append(dict(candidate=v,source='직접 입력' if v in menu else '자동 생성',original=rr[0],alternative=r,avg_old=a,avg_new=b,label=label,latest=latest))
     return base,items,notes
 
+def proposals(items):
+    # Only compare ratios calculated within the same request.
+    ranked=[]
+    for i,t in enumerate(items):
+        for p in t['pairs']:
+            if p['avg_new'] is None or not p['avg_old'] or p['avg_new']<=p['avg_old']: continue
+            if p['alternative'][2]<=p['original'][2]: continue
+            ranked.append((i,p))
+    return sorted(ranked,key=lambda x:x[1]['avg_new']/x[1]['avg_old'],reverse=True)
+
+def link_memory(url,write=None):
+    if not hasattr(st.components,'v2'):
+        st.warning('브라우저 저장에는 streamlit==1.68.0을 사용하세요. 현재는 목록 백업을 이용하세요.')
+        return {}
+    key='wm_place_v1_'+hashlib.sha256(placekey(url).encode()).hexdigest()
+    bridge=st.components.v2.component('wm_browser_store',js="""
+export default function(component) {
+ const {data,setStateValue,parentElement}=component;
+ try {
+   if(data.value) localStorage.setItem(data.id,JSON.stringify(data.value));
+   const raw=localStorage.getItem(data.id)||"{}";
+   if(parentElement._memory!==raw){
+     parentElement._memory=raw;
+     setStateValue("snapshot",raw);
+   }
+ } catch(e) {setStateValue("snapshot",'{"blocked":true}');}
+}
+""")
+    response=bridge(key=key+('write' if write else 'read'),data={'id':key,'value':write},on_snapshot_change=lambda:None)
+    try:
+        val=json.loads(response.snapshot or '{}')
+        if val.get('blocked'):
+            st.warning('브라우저 저장이 차단됐습니다. 매장 목록 백업을 사용하세요.')
+        if placekey(val['url'])==placekey(url) and isinstance(val.get('name'),str) and isinstance(val.get('keywords'),list) and valid(val['keywords'],5):
+            return val
+    except Exception: pass
+    return {}
+
 def board(name,day,pack,origin,chosen):
     base,items,notes=pack
     img=Image.new('RGB',(1280,1590),'#f1f5f6')
@@ -250,18 +288,18 @@ def board(name,day,pack,origin,chosen):
     for y,h in [(211,235),(472,570),(1068,264)]:
         d.rounded_rectangle((44,y,1236,y+h),28,fill='white')
     months=periods(day)
-    txt(80,243,'담당자가 확인한 변경안' if chosen else '검색 수요 요약',29,teal,1100,1)
+    txt(80,243,'1개 교체 제안  /  실제 메뉴 확인 후 적용' if chosen else '교체 보류  /  검색 수요 요약',29,teal,1100,1)
     final=[t['word'] for t in items]
     if chosen:
         i,p=chosen
         txt(80,300,final[i]+'  →  '+p['candidate'],44,ink,1100,1)
         final[i]=p['candidate']
-        text=f"3개월 평균   {fmt(p['avg_old'])} → {fmt(p['avg_new'])}     /     최근 월   {p['latest']}     /     실제 반영 전"
+        text=f"3개월 평균   {fmt(p['avg_old'])} → {fmt(p['avg_new'])}     /     최근 월   {p['latest']}     /     네이버 미반영"
     else:
         down=sum(None not in r[:3] and r[2]<r[0] for r in base)
         missing=sum(None in r[:3] for r in base)
         txt(80,300,f'첫 달 대비 하락 {down}개   ·   자료 부족 {missing}개',41,ink,1100,1)
-        text='하락은 검색 수요의 변화입니다. 매장 순위 하락이나 키워드 교체 필요성을 뜻하지 않습니다.'
+        text='담당자가 이번 달 변경하지 않기로 선택했습니다.' if proposals(items) else '최근 3개월 평균과 최근 월 지수가 모두 높은 대체 후보를 확인하지 못했습니다.'
     txt(80,381,text,28,grey)
     txt(80,512,'기존 5개 검색 추이',35,ink,660,1)
     txt(80,572,'최근 완료된 3개월의 첫 달과 마지막 달 비교   ·   검색 횟수가 아닌 상대지수',26,grey)
@@ -278,13 +316,15 @@ def board(name,day,pack,origin,chosen):
         for j,w in enumerate(final):
             txt(80+(j%3)*378,1175+65*(j//3),str(j+1)+'   '+w,30,teal if j==chosen[0] else ink,355,1)
     else:
-        higher=[(t,p) for t in items for p in t['pairs'] if p['label']=='후보 평균 높음']
-        txt(80,1170,f'기존보다 최근 3개월 평균이 높은 비교 쌍 {len(higher)}건  ·  변경 미확정',30,teal)
-        txt(80,1230,'실제 제공 메뉴와 검색 의도가 같은지 확인 후 결정하세요. 조회 실패 또는 누락은 비교에서 제외합니다.',24,grey)
-        txt(80,1274,'같은 기간에 함께 조회한 기존어와 후보만 비교합니다. 별도 조회 사이의 점수 비교는 하지 않습니다.',23,grey)
+        matched=[(t,p) for t in items for p in t['pairs'] if p['label']=='후보 평균 높음']
+        if matched:
+            for j,(t,p) in enumerate(matched[:3]):
+                txt(80,1160+50*j,t['word']+' → '+p['candidate']+'    /    최근 월 '+p['latest'],26,grey)
+        else:
+            txt(80,1180,'평균이 높은 대체어를 확인하지 못했습니다. 실제 메뉴나 서비스명을 추가해 비교하세요.',27,grey)
     txt(74,1371,'등록어 출처  '+origin+'    /    네이버 데이터랩 통합검색    /    12개월 중 최고 검색지수 100',24,grey)
     txt(74,1420,'네이버 작성 기준 10항   실제 메뉴·상품·서비스 등 한 단어씩 최대 5개. 홍보 표현과 나열은 제외될 수 있습니다.',24,grey)
-    txt(74,1469,'작성 기준 점검은 확인할 사항을 표시한 것이며 네이버 심사 결과가 아닙니다. — 는 자료 미제공입니다.',24,grey)
+    txt(74,1469,'앱 제안 기준   최근 월과 3개월 평균 모두 우세한 후보 중 평균 증가율 순 · 네이버 심사와 별개',24,grey)
     txt(74,1518,'검색지수만으로 매장 유입·노출 순위를 알 수 없으며 등록 반영이나 순위 상승은 보장되지 않습니다.',24,grey)
     out=io.BytesIO()
     img.save(out,'PNG')
@@ -366,6 +406,8 @@ def monthly():
     name=''
     origin=mode
     source=mode
+    remembered={}
+    persist=False
     if mode=='저장 매장':
         if not book:
             st.info('왼쪽 메뉴에서 목록을 복원하거나 먼저 분석해 주세요.')
@@ -375,6 +417,8 @@ def monthly():
         url=entry.get('url','')
         source+=k
     elif mode=='링크':
+        st.caption('링크에 등록어가 연결돼 있으면 Enter로 분석합니다. 키워드를 Gemini와 네이버 데이터랩에 전송합니다. 이 브라우저에 매장명·링크·등록어를 저장합니다.')
+        persist=st.sidebar.checkbox('이 브라우저에 매장 기억',value=True,help='공용 PC에서는 끄세요. 저장 데이터 삭제는 브라우저의 이 사이트 데이터 삭제를 사용하세요.')
         url=st.text_input('플레이스 공유 링크').strip()
         if not url:
             if book: backup(book)
@@ -384,6 +428,7 @@ def monthly():
             st.error('네이버 장소 상세 링크나 naver.me 공유 링크를 사용하세요.')
             return
         source+=url
+        if persist: remembered=link_memory(url)
         cache=state.setdefault('public_records',{})
         if url not in cache or st.sidebar.button('공개 페이지 다시 확인'):
             try: cache[url]=public_record(url)
@@ -392,12 +437,12 @@ def monthly():
         if entry.get('keywords'):
             origin='공개 페이지'
             st.caption('공개 페이지에서 읽은 항목입니다. 관리자 값과 다르면 수정하세요.')
-        elif k in book:
-            entry=book[k]
+        elif k in book or remembered:
+            entry=book.get(k) or remembered
             origin='저장 목록'
-            st.info('저장한 등록값으로 분석합니다. 최근 변경된 경우 아래에서 수정하세요.')
+            st.info('저장한 등록값 사용 · '+str(entry.get('date','날짜 미상'))+' · 관리자에서 바꾼 경우 아래에서 갱신하세요.')
         else:
-            st.warning('공개 링크에서 대표키워드를 확인하지 못했습니다. 처음 한 번 관리자 등록어 5개를 붙여넣으세요. 다음 접속에는 매장 목록 백업을 복원하세요.')
+            st.warning('공개 링크에서 대표키워드를 확인하지 못했습니다. 처음 한 번 관리자 등록어 5개를 붙여넣으세요. 같은 브라우저에서 저장한 뒤에는 링크로 조회됩니다.')
     elif mode=='캡처':
         st.caption('키워드 부분만 올려주세요. 인식용 이미지가 Gemini에 전송됩니다.')
         shot=st.file_uploader('대표키워드 화면',type=['png','jpeg','jpg','webp'])
@@ -422,6 +467,8 @@ def monthly():
         if msg: st.warning(msg+' · 아래에 직접 입력해도 됩니다.')
         entry={'keywords':vals}
     uid=hashlib.sha256((source+str(entry.get('keywords'))).encode()).hexdigest()[:16]
+    if mode=='링크' and entry.get('keywords') and state.get('pinned_'+k):
+        uid=state['pinned_'+k]
     saved_name=entry.get('name','')
     if saved_name in entry.get('keywords',[]) or saved_name=='대표키워드 분석': saved_name=''
     with st.expander('매장명과 등록어 확인 · 수정',expanded=not bool(entry.get('keywords'))):
@@ -442,7 +489,11 @@ def monthly():
     if old!=entry.get('keywords'): origin='직접 확인'
     st.caption(' · '.join(old))
     st.caption('실행 시 등록 키워드가 후보 생성용 Gemini로 전송됩니다. 네이버 데이터랩은 최대 6회 조회합니다.')
-    if st.button('대표키워드 5개 분석',type='primary'):
+    auto=mode=='링크' and bool(entry.get('keywords')) and state.get('ran_link')!=(url,day.isoformat(),old) and not menu
+    if st.button('대표키워드 5개 분석',type='primary') or auto:
+        if mode=='링크':
+            state['ran_link']=(url,day.isoformat(),old)
+            state['pinned_'+k]=uid
         state.pop('diagnosis',None)
         if not cid or not secret:
             st.error('NAVER_CLIENT_ID와 NAVER_CLIENT_SECRET을 확인하세요.')
@@ -459,9 +510,24 @@ def monthly():
     _,pack,origin=state['diagnosis']
     base,items,notes=pack
     record=dict(name=name,url=url,keywords=old,area='',category='',date=day.isoformat())
+    if origin=='저장 목록': record['date']=entry.get('date','날짜 미상')
     book[profile_id(record)]=record
+    if mode=='링크' and persist: link_memory(url,record)
     backup(book)
     for note in notes: st.warning(note)
+    ranked=proposals(items)
+    chosen=ranked[0] if ranked else None
+    if chosen:
+        j,q=chosen
+        st.success('우선 교체 제안  ·  '+old[j]+' → '+q['candidate'])
+        st.write(f"기존 검색 추이 {items[j]['trend']}  /  3개월 평균 {fmt(q['avg_old'])} → {fmt(q['avg_new'])}  /  최근 월 {fmt(q['original'][2])} → {fmt(q['alternative'][2])}")
+        st.caption('앱은 최근 월과 3개월 평균이 모두 더 높은 후보를 평균 증가율순으로 제시합니다. 네이버 공식 교체 기준이 아닙니다. 같은 상품·지역·검색 의도인지 확인하세요.')
+    else:
+        st.warning('교체 보류 · 최근 월과 3개월 평균이 모두 높은 후보를 확인하지 못했습니다.')
+        for t in items:
+            for p in t['pairs']:
+                if p['label']=='후보 평균 높음':
+                    st.write('추가 검토 · '+t['word']+' → '+p['candidate']+' · 3개월 평균은 높지만 최근 월은 '+p['latest'])
     labels=[m[:7] for m in periods(day)]
     st.subheader('1. 등록어 5개와 검색 추이')
     st.caption('첫 달 대비 마지막 달 변화율입니다. 작년 같은 달은 계절 참고용이며 평가점수에 합산하지 않습니다. — 표시는 누락값입니다.')
@@ -484,18 +550,16 @@ def monthly():
             for p in t['pairs']:
                 st.caption(p['source']+' · 실제 제공 여부 확인 필요')
                 st.table(pd.DataFrame([p['original'],p['alternative']],index=[t['word'],p['candidate']],columns=labels))
-    chosen=None
-    st.subheader('3. 변경안과 보고서')
-    if pairs:
-        st.info('표에서 평균이 높았던 표현만 비교용으로 표시합니다. 네이버가 권장하거나 승인한 후보가 아닙니다. 최신 월이 더 낮다면 추세도 함께 살펴보세요.')
-        token=hashlib.sha256(str((signature,pack)).encode()).hexdigest()[:15]
-        sel=st.selectbox('검토할 변경안 최대 1개',['변경 미확정']+list(pairs),key='pick'+token)
-        if sel in pairs:
-            idx,p=pairs[sel]
-            st.write(f"최근 월 지수  {fmt(p['original'][2])} → {fmt(p['alternative'][2])}  /  작년 같은 달  {fmt(p['original'][3])} → {fmt(p['alternative'][3])}")
-            if st.checkbox('실제 제공하는 메뉴·상품·서비스이고 기존 검색 의도와 맞으며 한 단어임을 확인했습니다.',key='ok'+token+sel):
-                chosen=pairs[sel]
-    else: st.info('평균이 높은 후보가 확인되지 않았습니다. 등록어를 자동으로 유지 또는 교체 판정하지 않습니다.')
+    st.subheader('3. 추천 적용 시 대표키워드 5개')
+    if ranked:
+        opts=[old[i]+' → '+p['candidate'] for i,p in ranked]+['이번 달 변경 안 함']
+        idx=st.selectbox('보고서에 표시할 제안',range(len(opts)),format_func=lambda j:opts[j],key='sel'+hashlib.sha256(str((signature,opts)).encode()).hexdigest())
+        chosen=ranked[idx] if idx<len(ranked) else None
+    confirmed=False
+    if chosen:
+        ix,pp=chosen
+        confirmed=st.checkbox('실제 제공하는 메뉴와 일치하며 검색 의도를 확인했습니다.',key='ok'+uid+old[ix]+pp['candidate'])
+        if not confirmed: st.caption('아직 확인 전인 제안입니다. 플레이스나 저장된 기존 키워드는 바뀌지 않습니다.')
     final=old[:]
     if chosen: final[chosen[0]]=chosen[1]['candidate']
     st.code(', '.join(final),language=None)
@@ -505,7 +569,7 @@ def monthly():
         st.download_button('광고주 보고서 PNG',png,filename+'.png','image/png')
         st.image(png,width=800)
     except Exception as exc: st.warning('한글 폰트와 이미지 설정 확인 필요 · '+type(exc).__name__)
-    st.download_button('데이터랩 비교 내역 JSON',json.dumps(dict(date=str(day),months=labels,store=name,origin=origin,registered=old,indices=base,comparisons=items,proposal=final,confirmed=bool(chosen),notes=notes,sources=[POLICY,SEARCH,API]),ensure_ascii=False,indent=2).encode(),filename+'.json','application/json')
+    st.download_button('데이터랩 비교 내역 JSON',json.dumps(dict(date=str(day),months=labels,store=name,origin=origin,registered=old,indices=base,comparisons=items,proposal=final,confirmed=confirmed,notes=notes,sources=[POLICY,SEARCH,API]),ensure_ascii=False,indent=2).encode(),filename+'.json','application/json')
     st.markdown('[스마트플레이스 열기](https://new.smartplace.naver.com/) · 내 업체 → 정보 수정 → 기본정보 → 대표키워드')
     st.caption('수정 전 기존 등록어를 보관하고 심사 후 실제 반영 여부를 확인하세요. 변경 전후 같은 길이의 기간으로 매장 유입과 예약 변화를 확인하세요.')
 
