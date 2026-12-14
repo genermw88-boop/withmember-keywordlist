@@ -118,7 +118,57 @@ class Visible(HTMLParser):
     def handle_data(self,s):
         if not self.skip and s.strip(): self.parts.append(s.strip())
 
+import time
+from email.utils import parsedate_to_datetime
+from functools import lru_cache
+
+def lists_in(source,field='keywordList'):
+    """Read only JSON string arrays. Never run page scripts."""
+    found=[]
+    dec=json.JSONDecoder()
+    pat=re.compile(r'(?<![\w$])["\x27]?'+re.escape(field)+r'["\x27]?\s*:\s*(?=\[)',re.I)
+    if field.lower() not in source.lower() and not source.lstrip().startswith('['): return []
+    raw=source
+    for _ in range(4):
+        hits=list(pat.finditer(raw))
+        starts=[m.end() for m in hits]
+        if raw.lstrip().startswith('['): starts.append(len(raw)-len(raw.lstrip()))
+        for start in starts[:80]:
+            try: value,_=dec.raw_decode(raw[start:start+2400])
+            except (ValueError,RecursionError): continue
+            if isinstance(value,list) and valid(value,5):
+                vals=[v.strip() for v in value]
+                if vals not in found: found.append(vals)
+        if found: break
+        new=unescape(raw).replace(r'\u0022','"').replace(r'\x22','"').replace(r'\"','"').replace('\\\\','\\')
+        if new==raw: break
+        raw=new
+    return found
+
 def extract(html):
+    matches=lists_in(html)
+    if len(matches)==1: return matches[0]
+    if matches: raise ValueError('서로 다른 keywordList')
+    return legacy_extract(html)
+
+def retry_seconds(headers):
+    value=headers.get('Retry-After','') if headers else ''
+    try: return max(1,int(value))
+    except ValueError:
+        try: return max(1,int(parsedate_to_datetime(value).timestamp()-time.time())+1)
+        except Exception: return 120
+
+def frame_links(page,key):
+    raw=page[1]
+    urls=[]
+    for match in re.finditer(r'<iframe\b[^>]*?\bsrc\s*=\s*["\x27]([^"\x27]+)',raw,re.I):
+        u=urljoin(page[0],unescape(match[1]))
+        try: other=placekey(u)
+        except ValueError: continue
+        if other==key and u!=page[0] and u not in urls: urls.append(u)
+    return urls
+
+def legacy_extract(html):
     p=Visible()
     p.parts=[]
     p.feed(html)
@@ -371,7 +421,7 @@ def backup(book):
 
 from html import unescape
 from urllib.parse import urljoin
-from concurrent.futures import ThreadPoolExecutor
+
 
 class Meta(Visible):
     def __init__(self):
@@ -392,6 +442,7 @@ class Meta(Visible):
 
 def public_page(url):
     placekey(url)
+    if st.session_state.get('naver_until',0)>time.time(): return url,'',Meta(),'HTTP 429'
     try:
         req=urllib.request.Request(url,headers={'Accept-Language':'ko-KR,ko','User-Agent':'WithMemberPlace/1.0'})
         with urllib.request.build_opener(SafeRedirect()).open(req,timeout=7) as resp:
@@ -401,7 +452,10 @@ def public_page(url):
         meta=Meta()
         meta.feed(raw)
         return actual,raw,meta,''
-    except HTTPError as e: return url,'',Meta(),f'HTTP {e.code}'
+    except HTTPError as e:
+        if e.code==429:
+            st.session_state['naver_until']=time.time()+retry_seconds(e.headers)
+        return url,'',Meta(),f'HTTP {e.code}'
     except Exception as e: return url,'',Meta(),type(e).__name__
 
 def public_record(url):
@@ -419,14 +473,24 @@ def public_record(url):
                     actual=candidate
                     break
             except ValueError: continue
-    if key.startswith('place/') and not error.startswith('HTTP 4'):
+    direct=lists_in(raw)
+    if key.startswith('place/') and not error and not direct:
         number=key.split('/')[1]
         kind=re.search(r'/(restaurant|place|hairshop|nailshop|accommodation|hospital|beauty)/[0-9]+',actual)
-        prefix='https://m.place.naver.com/'+(kind[1] if kind else 'place')+'/'+number+'/'
-        urls=[prefix+s for s in ('home','information','menu') if prefix+s!=first[0].split('?')[0]]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            for page in pool.map(public_page,urls):
-                if placekey(page[0])==key: pages.append(page)
+        section=kind[1] if kind else 'place'
+        # Follow the current store's frame, never another venue's frame.
+        targets=frame_links(first,key)+[f'https://pcmap.place.naver.com/{section}/{number}/information',f'https://m.place.naver.com/{section}/{number}/information',f'https://m.place.naver.com/{section}/{number}/menu']
+        seen={first[0].split('?')[0]}
+        for target in targets[:5]:
+            base=target.split('?')[0]
+            if base in seen: continue
+            seen.add(base)
+            page=public_page(target)
+            if placekey(page[0])!=key: continue
+            pages.append(page)
+            if page[3] in ('HTTP 429','HTTP 403','HTTP 401'): break
+            direct=lists_in(page[1])
+            if direct: break
     names=[]; products=[]; groups=[]; desc=[]; sources=[]; errors=[]
     for loc,raw,p,err in pages:
         if err:
@@ -470,10 +534,10 @@ def public_record(url):
             for v in p.parts[:160]:
                 if '리뷰' in v: break
                 if len(v)<=40: desc.append(v)
-    values=groups[0] if groups and all(x==groups[0] for x in groups) else []
+    values=(direct[0] if len(direct)==1 else []) if direct else (groups[0] if groups and all(x==groups[0] for x in groups) else [])
     name=names[0] if names else ''
     evidence=' | '.join(dict.fromkeys(products+desc+[name]))[:4000]
-    return dict(name=name,keywords=values,products=products,evidence=evidence,sources=sources,errors=errors)
+    return dict(name=name,keywords=values,field='keywordList' if direct else '공개 페이지',ambiguous=len(direct)>1,products=products,evidence=evidence,sources=sources,errors=errors)
 
 def menu_words(entry):
     ev=entry['evidence']
@@ -657,7 +721,18 @@ def monthly():
     elif mode=='링크':
         st.caption('링크를 넣고 Enter를 누르세요. 공개 매장 정보와 키워드는 Gemini와 네이버 데이터랩에서 분석합니다. 등록어가 없으면 공개 메뉴를 조회합니다.')
         persist=st.sidebar.checkbox('이 브라우저에 매장 기억',value=True,help='공용 PC에서는 끄세요. 저장 데이터 삭제는 브라우저의 이 사이트 데이터 삭제를 사용하세요.')
-        url=st.text_input('플레이스 공유 링크',placeholder='https://naver.me/… 또는 네이버 지도 상세 주소').strip()
+        url=st.text_input('플레이스 공유 링크',placeholder='네이버 공유 링크 또는 브라우저 도구에서 복사한 매장 정보').strip()
+        transfer=None
+        if url.startswith('WMPLACE:'):
+            try:
+                payload=json.loads(url[8:])
+                url=payload['url']
+                placekey(url)
+                if not isinstance(payload['keywordList'],list) or not valid(payload['keywordList'],5): raise ValueError
+                transfer=dict(keywords=payload['keywordList'],name=str(payload.get('name',''))[:50],field='브라우저 keywordList')
+            except Exception:
+                st.error('복사한 매장 정보가 올바르지 않습니다.')
+                return
         shared=re.search(r'https://(?:naver[.]me|(?:[a-z]+[.])*naver[.]com)/[^\s]+',url)
         if shared: url=shared[0].rstrip(').,]')
         if not url:
@@ -672,35 +747,52 @@ def monthly():
         if persist: remembered=link_memory(url)
         cache=state.setdefault('public_records',{})
         saved=book.get(k) or remembered
-        if saved and st.sidebar.button('이 매장 등록어 갱신',key='update'+k):
-            state['edit_'+k]=True
-        if state.get('edit_'+k):
-            if st.button('갱신 취소'):
-                state.pop('edit_'+k,None)
-                st.rerun()
-            bind_place(url,k,{'name':saved.get('name','')},day)
-            return
-        if saved:
-            entry=saved
-            origin='저장 목록'
-            st.info('저장한 등록어 기준 · '+str(entry.get('date','날짜 미상'))+' · 네이버 실시간 조회가 아닙니다. 변경 시 왼쪽에서 갱신하세요.')
+        refresh=st.sidebar.button('공개 정보 다시 확인',key='refresh'+k)
+        if refresh:
+            cache.pop(url,None)
+            state.pop('ran_link',None)
+            state.pop('pinned_'+k,None)
+        if transfer:
+            entry=transfer
+            saved=None
+            origin=transfer['field']
         else:
-            if url not in cache or st.sidebar.button('공개 페이지 다시 확인'):
-                state.pop('discovered',None)
-                state.pop('ran_link',None)
-                state.pop('pinned_'+k,None)
-                try: cache[url]=public_record(url)
-                except Exception as e: cache[url]={'errors':[type(e).__name__]}
+            if url not in cache:
+                with st.spinner('매장 상세 프레임의 keywordList 확인 중'):
+                    try: cache[url]=public_record(url)
+                    except Exception as e: cache[url]={'errors':[type(e).__name__]}
             entry=cache[url]
+            origin=entry.get('field','공개 페이지')
             if entry.get('keywords'):
-                origin='공개 페이지'
-                st.caption('공개 페이지에서 읽은 값입니다. 실제 등록어와 대조하세요.')
+                if saved and not entry.get('name'): entry['name']=saved.get('name','')
+                saved=None
             else:
-                if entry.get('evidence','').strip(' |'):
-                    discovery(entry,url,day)
-                    st.divider()
-                bind_place(url,k,entry,day)
-                return
+                wait=max(0,int(state.get('naver_until',0)-time.time())+1)
+                if 'HTTP 429' in entry.get('errors',[]):
+                    st.warning('네이버 공개 페이지 요청 제한(429) · 데이터랩 인증 오류가 아닙니다. '+(f'{wait}초 이후 왼쪽에서 다시 확인하세요.' if wait else '왼쪽에서 공개 정보를 다시 확인할 수 있습니다.'))
+                if entry.get('ambiguous'): st.warning('여러 매장의 목록이 있어 자동 선택하지 않았습니다.')
+                if saved and not state.get('src'+k) and not st.sidebar.checkbox('프레임 값으로 갱신',key='renew'+k):
+                    entry=saved
+                    origin='저장 목록'
+                    st.info('저장값 사용 · '+str(entry.get('date','날짜 미상'))+' · 실시간 등록값 미확인')
+                else:
+                    saved=None
+                    st.write('**열린 매장 프레임에서 가져오기**')
+                    st.caption('프레임 소스에서 keywordList와 바로 뒤의 대괄호 부분만 복사한 뒤 아래에 붙여넣고 Enter를 누르세요. 전체 페이지나 로그인 정보는 붙여넣지 마세요.')
+                    part=st.text_input('keywordList 일부',key='src'+k,max_chars=1500,placeholder='“keywordList” 뒤의 [ ... ] 부분만 복사해도 됩니다.')
+                    vals=lists_in(part)
+                    if len(vals)!=1:
+                        if part: st.warning('서로 다른 키워드 5개가 담긴 배열 하나만 선택하세요.')
+                        if entry.get('evidence','').strip(' |'):
+                            with st.expander('공개 메뉴 기반 분석'): discovery(entry,url,day)
+                        with st.expander('기존 연결 파일 또는 관리자 캡처 사용'):
+                            bind_place(url,k,entry,day)
+                        return
+                    origin='프레임 keywordList'
+                    entry=dict(name=entry.get('name',''),keywords=vals[0])
+        if not saved:
+            st.caption('읽은 위치 · '+origin)
+            if not entry.get('name') and saved is None: entry['name']=book.get(k,{}).get('name','')
         if persist and saved:
             link_memory(url,entry)
             if state.get('save_pending')==k and (not remembered or remembered.get('keywords')!=entry.get('keywords')):
@@ -731,8 +823,7 @@ def monthly():
         if msg: st.warning(msg+' · 아래에 직접 입력해도 됩니다.')
         entry={'keywords':vals}
     uid=hashlib.sha256((source+str(entry.get('keywords'))).encode()).hexdigest()[:16]
-    if mode=='링크' and entry.get('keywords') and state.get('pinned_'+k):
-        uid=state['pinned_'+k]
+
     saved_name=entry.get('name','')
     if saved_name in entry.get('keywords',[]) or saved_name=='대표키워드 분석': saved_name=''
     if mode=='링크' and saved:
@@ -772,6 +863,9 @@ def monthly():
                 state['diagnosis']=(signature,pack,origin)
             except HTTPError as e: st.error(f'데이터랩 오류 {e.code} · API 권한과 이용 한도를 확인하세요.')
             except Exception as e: st.error('분석 중단 · '+type(e).__name__+' · 다시 실행하세요.')
+    previous=state.get('diagnosis')
+    if previous and previous[0][:-1]==signature[:-1] and previous[0]!=signature:
+        state['diagnosis']=(signature,previous[1],previous[2])
     if state.get('diagnosis',(None,))[0]!=signature:
         if book: backup(book)
         return
