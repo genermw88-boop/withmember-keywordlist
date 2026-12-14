@@ -18,17 +18,102 @@ st.set_page_config(
 st.title("🎯 스마트플레이스 SEO 대표 키워드 자동 추출기")
 st.markdown("매장명, 지역명, 업종, 그리고 선택적 이벤트 조건을 입력하면 네이버 스마트플레이스 알고리즘에 맞춘 **맞춤형 핵심 키워드**를 추출하고 이미지로 제공합니다.")
 
-# API 키 설정 (Streamlit Secrets 우선 확인, 없으면 사이드바 입력창 활용)
-if "GEMINI_API_KEY" in st.secrets:
-    api_key = st.secrets["GEMINI_API_KEY"]
-else:
-    with st.sidebar:
-        st.header("⚙️ 시스템 설정")
-        api_key = st.text_input("Gemini API Key", type="password", help="Google AI Studio에서 발급받은 API 키를 입력하세요.")
-        st.divider()
-        st.markdown("### 💡 개발자 팁")
-        st.info("지역명은 '남양주시 별내동'처럼 세부 동 단위까지 입력할수록 정확도가 높아집니다.")
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
 
+def previous_month(today):
+    end = today.replace(day=1) - timedelta(days=1)
+    return end.replace(day=1).isoformat(), end.isoformat()
+
+def compare(words, start, end, cid, secret):
+    groups = [{"groupName": str(i), "keywords": [word]} for i, word in enumerate(words)]
+    payload = dict(startDate=start, endDate=end, timeUnit="month", keywordGroups=groups)
+    request = urllib.request.Request(
+        "https://naverapihub.apigw.ntruss.com/search-trend/v1/search",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-NCP-APIGW-API-KEY-ID": cid,
+                 "X-NCP-APIGW-API-KEY": secret})
+    with urllib.request.urlopen(request, timeout=12) as response:
+        results = json.load(response)["results"]
+    ratios = {r["title"]: sum(float(d["ratio"]) for d in r["data"]
+                              if d["period"] == start) for r in results}
+    scores = [ratios[str(i)] for i in range(len(words))]
+    high = max(scores)
+    return [word for word, score in zip(words, scores) if score == high and high > 0]
+
+def select_top(words, *args):
+    if len(words) < 2:
+        return [], False
+    leaders = compare(words[:5], *args)
+    tied = len(leaders) > 1
+    for i in range(5, len(words), 4):
+        batch = words[i:i+4]
+        if leaders:
+            finalists = compare(leaders[:1] + batch, *args)
+            tied = len(finalists) > 1 or (tied and leaders[0] in finalists)
+            leaders = finalists
+        else:
+            leaders = compare(words[:1] + batch, *args)
+            tied = len(leaders) > 1
+    return leaders[:1], tied
+
+def ranked_table(raw, cid, secret, today):
+    rows = []
+    for line in raw.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or re.fullmatch(r"[: -]+", cells[0]):
+            continue
+        word = re.sub(r"<br\s*/?>", " ", cells[1]).strip("* `")
+        if not word or "키워드" in word and "구분" in cells[0]:
+            continue
+        if any(x in re.sub(r"\s", "", word) for x in ("맛집", "추천")):
+            continue
+        rows.append([cells[0], word, cells[2]])
+    if not rows:
+        raise ValueError("키워드 표를 읽지 못했습니다. 다시 생성해 주세요.")
+    unique = {}
+    for row in rows:
+        unique.setdefault("".join(row[1].lower().split()), row)
+    rows = list(unique.values())
+    start, end = previous_month(today)
+    if cid and secret:
+        try:
+            top, tied = select_top([r[1] for r in rows], start, end, cid, secret)
+            if top:
+                winner = next(r for r in rows if r[1] == top[0])
+                rows.remove(winner)
+                rows.insert(0, winner)
+                label = "공동 1위 중 첫 후보" if tied else "1위"
+                note = f"{start[:7]} 데이터랩 · 후보 {len(rows)}개 중 {label}"
+                winner[0] = "월간 1위 · " + winner[0]
+                winner[2] = note + " / " + winner[2]
+                st.success(f"{note}  |  {winner[1]}")
+            else:
+                st.warning("비교할 후보 또는 전월 검색 데이터가 부족해 1위를 표시하지 않았습니다.")
+        except HTTPError as err:
+            st.warning(f"데이터랩 오류 {err.code} · 인증 정보와 API 권한, 호출 한도를 확인하세요. 기본 결과만 표시합니다.")
+        except (OSError, ValueError, KeyError, TypeError):
+            st.warning("데이터랩 응답을 확인할 수 없어 기본 결과만 표시합니다.")
+    else:
+        st.info("네이버 인증 정보가 없어 기본 결과만 표시합니다.")
+    return "| 구분 | 추천 키워드 | 타겟팅 전략 및 예상 검색 의도 |\n|---|---|---|\n" + "\n".join(
+        "| " + " | ".join(r) + " |" for r in rows)
+
+def credential(key, label):
+    value = os.getenv(key)
+    if not value:
+        try:
+            value = st.secrets.get(key)
+        except FileNotFoundError:
+            pass
+    return (value or st.sidebar.text_input(label, type="password")).strip()
+
+st.sidebar.header("API 설정")
+api_key = credential("GEMINI_API_KEY", "Gemini API Key")
+cid = credential("NAVER_CLIENT_ID", "네이버 Client ID")
+secret = credential("NAVER_CLIENT_SECRET", "네이버 Client Secret")
+st.caption("실행일 기준 지난달 네이버 통합검색 상대지수로 후보 중 1개를 선정합니다. 동률이면 앞선 후보를 선택합니다.")
 # 메인 입력 폼
 col1, col2, col3 = st.columns(3)
 
@@ -45,7 +130,7 @@ event_input = st.text_input("🎯 이벤트 / 시즌별 키워드 조건 (선택
 # 🔤 폰트 다운로드 및 적용 (검증된 CDN 링크 사용)
 @st.cache_resource
 def load_robust_font():
-    font_path = "/tmp/NanumGothic.ttf"
+    font_path = os.path.join(__import__("tempfile").gettempdir(), "NanumGothic.ttf")
     
     # 1. 시스템 설치 폰트 확인
     system_font_paths = [
@@ -73,7 +158,7 @@ def load_robust_font():
         for url in urls:
             try:
                 req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req) as response, open(font_path, 'wb') as out_file:
+                with urllib.request.urlopen(req, timeout=8) as response, open(font_path, 'wb') as out_file:
                     out_file.write(response.read())
                 if os.path.exists(font_path) and os.path.getsize(font_path) > 100000:
                     break
@@ -267,7 +352,7 @@ if st.button("🚀 키워드 추출 및 이미지 생성 시작", type="primary"
                 - 롱테일 키워드는 기계적인 나열이 아닌, 소비자가 포털 검색창에 실제로 입력하는 것처럼 자연스럽고 매끄러운 어구로 구성해주세요.
 
                 [출력 형식]
-                결과는 마크다운 테이블 형태로 깔끔하게 출력해줘. (줄바꿈이 필요한 경우 HTML <br> 태그를 사용해도 좋습니다.)
+                모든 키워드에 지역명을 포함하고 중복 없이 작성하세요. 결과는 마크다운 테이블 형태로 깔끔하게 출력해줘. (줄바꿈이 필요한 경우 HTML <br> 태그를 사용해도 좋습니다.)
                 컬럼 구성: [구분 | 추천 키워드 | 타겟팅 전략 및 예상 검색 의도]
                 """
 
@@ -276,18 +361,18 @@ if st.button("🚀 키워드 추출 및 이미지 생성 시작", type="primary"
                     contents=prompt,
                 )
 
-                st.success("✨ 키워드 추출 및 이미지 변환이 완료되었습니다!")
+                result = ranked_table(response.text, cid, secret, datetime.now(timezone(timedelta(hours=9))).date())
                 st.divider()
                 
                 # 1. 텍스트 결과 출력
                 st.markdown("### 📋 텍스트 결과")
-                st.markdown(response.text)
+                st.markdown(result)
                 
                 st.divider()
 
                 # 2. 이미지 변환 및 출력
                 st.markdown("### 🖼️ 이미지 결과 및 다운로드")
-                img_buffer = markdown_table_to_image_pil(response.text, title=f"[{store_name}] 스마트플레이스 맞춤형 SEO 키워드 전략")
+                img_buffer = markdown_table_to_image_pil(result, title=f"[{store_name}] 스마트플레이스 맞춤형 SEO 키워드 전략")
                 
                 st.image(img_buffer, caption="생성된 키워드 분석표 이미지", use_container_width=True)
 
